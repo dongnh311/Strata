@@ -145,6 +145,13 @@ leaves this PC slower, or lets a screen write an old number back over a tuned co
   page at `max_tokens` 8192 in 24 s; the car page with `max_tokens` empty — 29,908 chars, `finish` stop, zero tool
   calls, 613 s. 4000 tokens cannot hold the page (thinking plus page): use empty or 16384+. After a merge, grep
   `serve/mcp.py` for `_ANSWER_CONTENT` and `serve/server.py` for `without_content_tools` / `refused_text`.
+- **SVG attachments in the web page (2026-11-30).** `serve/web/app.js` `svgPng` draws an attached SVG into a canvas
+  (at most 1024 px on the long side, white background) and sends that PNG: the server's reader (Pillow, then
+  stb_image) has no SVG decoder, so an SVG used to end as a 400 "the image could not be read". A browser that
+  cannot draw the file falls back to sending it as it is, so the server's own message still appears. Verified in
+  headless Chrome: a 400x200 SVG with "42" and a red circle became a 1024x512 PNG and the model answered "42,
+  red". The app's own chat still takes only PNG/JPEG/WebP (`attachChatPhoto` in `app/host/src/lib/chat-photos.ts`),
+  so an SVG there gets its "Attach a PNG, JPEG or WebP picture" note.
 - **Empty-answer retry (2026-11-10).** The webchat can end a reply after thinking with no answer and no call (with
   or without MCP tools), so the page showed a thought and then nothing. Both webchat paths now ask once more with
   `enable_thinking: False`: `run_with_mcp` and `run_with_empty_retry` in `serve/server.py`. The thinking is quoted in

@@ -1792,11 +1792,69 @@ function isTextFile(f) {
 // history.js (StrataHistory.makeThumb, #5998 review): it never rejects and nothing waits for it, so a picture the browser cannot draw keeps its original.
 const thumbDeps = {makeImage: () => new Image(), makeCanvas: () => document.createElement("canvas")};
 
+// An SVG is vector, and the server's reader (Pillow, then stb_image) cannot decode it. Draw it here first,
+// at most 1024 px on the long side (SVGs scale cleanly), and attach the PNG the model can read.
+function svgPng(f) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(reader.error || new Error("read"));
+    reader.onload = () => {
+      const text = String(reader.result || "");
+      let w = 0, h = 0;
+      const vb = /viewBox\s*=\s*["']\s*[-+\d.]+[\s,]+[-+\d.]+[\s,]+([\d.]+)[\s,]+([\d.]+)/i.exec(text);
+      if (vb) { w = +vb[1]; h = +vb[2]; }
+      if (!(w > 0 && h > 0)) {
+        const wm = /<svg[^>]*\bwidth\s*=\s*["']([\d.]+)/i.exec(text);
+        const hm = /<svg[^>]*\bheight\s*=\s*["']([\d.]+)/i.exec(text);
+        if (wm && hm) { w = +wm[1]; h = +hm[1]; }
+      }
+      if (!(w > 0 && h > 0)) { w = h = 1024; }
+      const k = Math.min(8, Math.max(0.05, 1024 / Math.max(w, h)));
+      const cw = Math.max(16, Math.min(2048, Math.round(w * k)));
+      const ch = Math.max(16, Math.min(2048, Math.round(h * k)));
+      const url = URL.createObjectURL(new Blob([text], {type: "image/svg+xml"}));
+      const img = new Image();
+      img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("image")); };
+      img.onload = () => {
+        URL.revokeObjectURL(url);
+        const canvas = document.createElement("canvas");
+        canvas.width = cw; canvas.height = ch;
+        const g = canvas.getContext("2d");
+        g.fillStyle = "#fff";                        // a drawing on a transparent sheet reads better on white
+        g.fillRect(0, 0, cw, ch);
+        g.drawImage(img, 0, 0, cw, ch);
+        try { resolve(canvas.toDataURL("image/png")); } catch (e) { reject(e); }
+      };
+      img.src = url;
+    };
+    reader.readAsText(f);
+  });
+}
+
 function addFiles(files) {
   for (const f of files) {
-    if (f.type.startsWith("image/")) {
+    const svg = f.type === "image/svg+xml" || /\.svg$/i.test(f.name);
+    if (svg || f.type.startsWith("image/")) {
       if (!health.images) { toast("warn", tr("file.picturesOff", "Pictures are off"), tr("file.picturesOffText", "This model can't read pictures. You can still attach text files.")); continue; }
       if (f.size > 20e6) { toast("warn", tr("file.pictureBig", "Picture too large"), tr("file.pictureBigText", "{name} is over 20 MB.", {name: f.name})); continue; }
+      if (svg) {
+        svgPng(f).then((url) => {
+          const entry = {kind: "image", name: f.name || tr("file.pasted", "pasted image"), url};
+          attachments.push(entry);
+          renderAttachments();
+          StrataHistory.makeThumb(url, thumbDeps).then((thumb) => { if (thumb) entry.thumb = thumb; });
+        }).catch(() => {                            // an SVG this browser cannot draw goes as it is, so the server explains
+          const r = new FileReader();
+          r.onload = () => {
+            const entry = {kind: "image", name: f.name || tr("file.pasted", "pasted image"), url: r.result};
+            attachments.push(entry);
+            renderAttachments();
+            StrataHistory.makeThumb(r.result, thumbDeps).then((thumb) => { if (thumb) entry.thumb = thumb; });
+          };
+          r.readAsDataURL(f);
+        });
+        continue;
+      }
       const r = new FileReader();
       r.onload = () => {
         const url = r.result;
