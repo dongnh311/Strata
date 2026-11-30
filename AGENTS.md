@@ -1,9 +1,9 @@
 # AGENTS.md
 
-Version 0.2.22 (source merged from upstream v0.2.22; the app and Terminal are 0.2.22 and Control and the
-engine packages are 0.1.69 — the engine binary on this PC is 0.1.69, built from the merged source into
-`D:\GitHub\Strata-data\build-v034` and running in production; `build-v033` (0.1.62), `build-v032` (0.1.60.1),
-`build-v031` (0.1.59.1) and `build-v030` stay for rollback). The public model families are
+Version 0.2.23 (source merged from upstream v0.2.23; the app and Terminal are 0.2.23 and Control and every
+engine package are 0.1.70 — the engine binary on this PC is 0.1.70, built from the merged source into
+`D:\GitHub\Strata-data\build-v035` and running in production; `build-v034` (0.1.69), `build-v033` (0.1.62),
+`build-v032` (0.1.60.1), `build-v031` (0.1.59.1) and `build-v030` stay for rollback). The public model families are
 Qwen3.8-Flash-Next and Qwen3.6-35B-A3B (upstream removed DeepSeek V4.1-Flash in 0.2.14: the `dsv41` engine, its
 sources and docs are gone; our `strata-unc48l*` configs and the `unc48L` model were already deleted here). Read **[docs/AI_REFERENCE.md](docs/AI_REFERENCE.md)** for model availability, APIs, hardware limits and
 source-backed claims. Articles and videos should use **[docs/MEDIA_KIT.md](docs/MEDIA_KIT.md)**.
@@ -446,6 +446,42 @@ leaves this PC slower, or lets a screen write an old number back over a tuned co
   -31..44%). On the RAM side `--mmap-experts` is accepted by 0.1.69 and drops the 34.79 GiB arena (RAM free 2.6-3.8 ->
   **30.2 GB**) at 13K **312 tok/s prefill / 11.9 decode** against 800 / 34.9, and 55K 809 / 15.1 - it is a 3x slowdown,
   so the arena stays. The conversation cache (10 GB) is the only cheap RAM knob (`.orca\ab-mmapexperts.txt`).
+- **Merged v0.2.23 and built engine 0.1.70 (2026-11-30).** App and Terminal 0.2.23; Control and every engine
+  package 0.1.70. `D:\GitHub\Strata-data\build-v035\strata.exe` is that engine, built by `.orca\build-v035.cmd`
+  (the same flags as v034: the vendored `engine\third_party\strata-ggml`, no MMQ), and **prod runs it** (the
+  pre-switch config is `strata-ud-q2_0-tuned.json.bak-20261130-pre-v035`; `build-v034` is the rollback). 256
+  upstream commits, 329 files, +103,334 / -5,978; only **11 files** were touched by both sides. Conflicts:
+  `AGENTS.md` keeps this file; the 13 `.github/workflows` files stay deleted (the one upstream changed
+  included); `runner.py` keeps the fork's ds4 `--reserve-mib` mapping beside upstream's new `--draft on|off`
+  filter (the ds4 family is gone, so the mapping is dead but harmless). Auto-merged and checked:
+  `server.py`/`test_server.py` (the webchat guards, `system_prompt`, `strip_cjk`, `/v1/load` profiles all still
+  there), `settings.py`, `engine/CMakeLists.txt` (0.1.70 + the q4_1-pair and q2k-trim tests),
+  `expert_source.cpp` (upstream's GGUF startup fix + the fork's Windows `VirtualUnlock`), `native_expert.cpp`
+  (upstream `dot_x4` + the fork's Q2K trimmed rows). Upstream still lacks, and the merge keeps:
+  `_TOOL_HINTS`/`_ANSWER_CONTENT`, `without_content_tools`, the empty-answer retry, `answer_room_reserve`,
+  `system_prompt`, `strip_cjk`, the unc strength slider and Vietnamese labels in `web/`,
+  `_FORK_QWEN38_NAME`/`_EXCLUDED_NAME`, `trimmed_row_bytes`/`unpad_down`, `kNativeFF`. Upstream 0.2.22 already
+  had `_SLOWER` and `/v1/load`. Gates: undefined names 0; `pytest -k drafting` **453 passed, 2 skipped, 0
+  failed**; node drafting/split-app/ui-r3 **48/48**; `npm test` **2,425 tests, 2,275 pass, 2 fail** (only the
+  two EPERM-symlink ones). The serve guard files (`test_mcp`, `test_cjk`, `test_model_switch`, `test_server`)
+  gave **553 passed, 3 skipped, 13 failed**: 9 are pre-existing (ToolLoop 4, ToolImages 4, SharedSettings 1 -
+  identical on the pre-merge worktree), and 4 (`SilentEngine`) fail on a clean v0.2.23 worktree too: upstream's
+  new Windows crash-note tests expect POSIX signal names. Do not chase them. Engine: **2,336 expert slots**,
+  `vram_free` 1,540 MiB, `cvec=project:4-44`, MTP `basalt-rt` + the VI vocab (`draft head over 65568 tokens`,
+  Q4_0), 34.79 GiB loaded. One router-driven reload came up with 2,219 slots because the old CUDA context still
+  held VRAM while the cache was sized; unloading and loading again with the GPU quiet restored 2,336 - check
+  the slot count after any router restart. Same-day cold A/B against 0.1.69 (same config, 18082): 13K prefill
+  **886 vs 870**, decode 34.8 vs 35.5; 55K **1,025 vs 1,013**, decode 40.5 vs 42.4; 167K **961 vs 951**, decode
+  59.9 vs 61.7; a second pair gave 13K 855/847 and 31.5/37.3 (expert hit 0.345/0.399) and 55K 1,001/991 and
+  38.8/39.6, so the decode spread follows the expert-cache hit and draft acceptance, not the build;
+  `STRATA_DOT_X4=0` gave 55K 40.0 (no gain), and no decode kernel changed. Prefill is equal or better; the
+  floor stands. The upstream Windows GGUF start fix (#7131/#7155/#7206) and the crash-not-RAM note (#7245) are
+  in; the release itself says the GGUF fix was not run with a real GGUF model before release. Prod smoke: router
+  8081 chat with `Origin: http://127.0.0.1:8081` + `strata_mcp` answered (`ready`), an unknown origin + MCP gets
+  403 (a plain API call without `strata_mcp` is allowed), `/v1/models` lists `qwen3.8-flash-next-ud-q2_0`, the
+  tailnet 8443 answers 200. `stack.env STRATA_CONFIG` still names the old `strata-ds41-gateway.json`; the
+  router's own `QWEN_CFG` is the tuned config, so this is only cosmetic. Branch and tag `backup-pre-0.2.23` /
+  `backup-pre-0.2.23-tag` (merge commit `8134880bf`).
 - **Merged v0.2.16 and built engine 0.1.62 (2026-11-20).** App and Terminal 0.2.16; Control and every engine
   package 0.1.62. `D:\GitHub\Strata-data\build-v033\strata.exe` is that engine, built by `.orca\build-v033.cmd` from
   `-S D:\GitHub\Strata\engine` (own-stack: no llama.cpp MMQ options at all, ggml from the vendored
@@ -523,11 +559,11 @@ leaves this PC slower, or lets a screen write an old number back over a tuned co
   On engine 0.1.60.1 (2026-11-16, `build-v032`) UD-Q2_0 measured 802 (13K cold), **1006** (55K cold) and **902-907
   prefill / 46.8-49.4 decode at 236K** - the long row is above 0.1.59.1's 825.6 / 46.9, and the 13K 802 is inside the
   IQ1_M band, so the floor stands.
-- **How to check, in order:** `python -m pytest terminal/tests/terminal -k drafting` - **0 failed** is the bar now (2026-11-26:
-  450 passed, 2 skipped; the old `coder-iq1_m` / `test_the_names_the_setups_write` failures are gone and the two
+- **How to check, in order:** `python -m pytest terminal/tests/terminal -k drafting` - **0 failed** is the bar now (2026-11-30:
+  453 passed, 2 skipped; the old `coder-iq1_m` / `test_the_names_the_setups_write` failures are gone and the two
   SYCL-mount skips are this PC's layout); `node --test
   tests/drafting.test.mjs tests/split-app.test.mjs tests/ui-r3.test.mjs` in `app/host` - all green (48/48 on
-  2026-11-26); full `npm test` in `app/host` - only the two EPERM-symlink failures (chat-shell #4783, model-directory;
+  2026-11-30); full `npm test` in `app/host` - only the two EPERM-symlink failures (chat-shell #4783, model-directory;
   Windows permission, not the code) may stay, nothing new; then restart the engine,
   run `.venv\Scripts\python.exe .orca\bench-pack-ab.py strata-ud-q2_0-tuned.json`, and send one chat call with
   `Origin: http://127.0.0.1:8081` and `"strata_mcp": true` - it must answer; an unknown origin must still get a 403.
@@ -576,9 +612,10 @@ A merge is done only when every box is checked. Skip nothing because "it probabl
       to 1083 slots and decode to ~15 tok/s — that was NOT a merge regression). `nvidia-smi` must show ~12 GB free
       before starting exactly one server.
 - [ ] Start the production config on 18080, wait for `/v1/models`, then check `/metrics`: correct model id,
-      `drafting=mtp`, `spec=12`, expert slots at the full count for that pack (UD-IQ1_M ~2210; Q2_0 **2337** on
-      0.1.69, 2422 on 0.1.62-0.1.60.1), `vram_free_mib` ~1464–1546, no "below 1024 MiB" line in the log, and no
-      `small expert cache` line with `STRATA_PF_SMALL=0` set.
+      `drafting=mtp`, `spec=12`, expert slots at the full count for that pack (UD-IQ1_M ~2210; Q2_0 **2,336** on
+      0.1.70, 2337 on 0.1.69, 2422 on 0.1.62-0.1.60.1), `vram_free_mib` ~1464–1669, no "below 1024 MiB" line in
+      the log, and no `small expert cache` line with `STRATA_PF_SMALL=0` set. A router-driven restart can size the
+      cache while the old CUDA context still holds VRAM (2,219 slots): unload and load again with the GPU quiet.
 - [ ] `.venv\Scripts\python.exe .orca\bench-pack-ab.py <prod-config>` — compare against the floor numbers above
       (and the Q2_0 row). A number that went down means the merge changed behaviour: find the line, fix or
       revert it, re-merge. Never ship "everything broke".
