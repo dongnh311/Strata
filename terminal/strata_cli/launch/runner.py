@@ -32,7 +32,8 @@ from typing import Any, Callable
 from strata_cli.launch import access as acc
 from strata_cli.launch import modelstate
 from strata_cli.launch import settings as S
-from strata_cli.launch.catalog import Catalog, CatalogUnavailable
+from strata_cli.launch.catalog import Catalog, CatalogUnavailable, pick_row
+from strata_cli.launch.custom import custom_alias
 
 ROOT = Path(__file__).resolve().parents[2]
 WINDOWS = os.name == "nt"
@@ -328,6 +329,13 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
             del args[at:at + 2]
         is_ink = s.family == "inkling-2-mini" or str(cfg.get("arch") or "").lower() == "inkling2_loop"
         if is_ink:
+            # the picture reader (the Qwen rule, strata_control/vision_reader.py): off takes the engine's flag away with the Vision file, gpu / cpu are kept as asked;
+            # "on" keeps what setup resolved for the card
+            from strata_control import vision_reader as _VR
+            if s.vision in ("off", "no"):
+                args = _VR.set_reader_arg(args, None)
+            elif s.vision in ("gpu", "cpu") and "--vision" in args:
+                args = _VR.set_reader_arg(args, s.vision)
             if s.kv:
                 eff_kv, _ = S.safe_inkling_kv(s.kv, cfg.get("backend"))
                 if eff_kv:
@@ -386,10 +394,10 @@ def auto_signals(catalog, s: S.LaunchSettings, family: str | None) -> dict:
     real-use run); on a Mac the set decides (Metal IQ3_S is the MTP, the other sets DFlash2). Never raises."""
     try:
         from strata_control import drafting
-        path = catalog.installed_config(catalog.tag_of(s.family, s.model))
+        path = catalog.installed_config(catalog.tag_of(s.family, s.model, getattr(s, "custom_id", None)))
         cfg = apply_choices(read_config(path) if path is not None else {}, s)
         backend, archs = drafting.hardware_for(cfg.get("backend"))   # #5109: the config's card family on a mixed NVIDIA + AMD computer
-        return {"model_name": cfg.get("model_name") or catalog.model_name_of(family, s.model), "engine_backend": cfg.get("backend"),
+        return {"model_name": (catalog.model_name_of(family, s.model) if getattr(s, "custom_id", None) else None) or cfg.get("model_name") or catalog.model_name_of(family, s.model), "engine_backend": cfg.get("backend"),
                 **card_signals(cfg, s.gpus, {"backend": backend, "archs": archs})}
     except Exception:                                    # noqa: BLE001 - no signal: Auto as before
         return {}
@@ -575,7 +583,7 @@ def own_log_path(base: dict) -> str | None:
 
 #: The keys of the Settings view (serve/runconfig.py, the web page's About > Settings) that a start saved into this
 #: launch's config. They are not launch choices, and derive_config rebuilds the config from the installed one, so a
-#: value set on the page would quietly revert at the next start unless the earlier start's config carries it — the
+#: value set on the page would quietly revert at the next start unless the earlier start's config carries it â€” the
 #: same way strata_control/arg_layers.py keeps hand-edited engine options. Not here: "mtp" and drafting (the
 #: launcher decides those with --mtp and --drafting), "open_browser" (strata launch sets it itself), and
 #: "vram_reserve_mib" (an engine option that already survives as a flag in "args" with its "user_args" copy).
@@ -759,7 +767,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
     drafting_off = _drafting.normalize(chosen if chosen is not None else cfg.get("drafting")) == "off"
     if is_inkling and isinstance(cfg.get("args"), list):
         if drafting_off:
-            # #6670: strata-inkling defaults to dspark=1 unless --draft off is explicitly passed.
+            # #6670: strata-inkling drafts by default (when a drafter is there) unless --draft off is explicitly passed.
             out_args: list[str] = []
             i = 0
             raw_args = [str(a) for a in cfg["args"]]
@@ -799,7 +807,10 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         elif "--prompt-cache-spread" not in cfg["args"]:
             cfg["args"] = [*cfg["args"], "--prompt-cache-spread"]
     word_flags = S.WORD_VALUE_FLAGS
-    a_changes, e_changes = S.as_argv_changes(s.extra, bool_flags, word_flags) if s.extra else ({}, {})
+    extra = s.extra
+    if "--draft" in extra and not is_inkling:                # --draft on|off is Inkling-2-Mini's engine option: the other engines do not take it
+        extra = {k: v for k, v in extra.items() if k != "--draft"}
+    a_changes, e_changes = S.as_argv_changes(extra, bool_flags, word_flags) if extra else ({}, {})
     if s.family == "deepseek41":                             # the fork's DeepSeek engine spells it --reserve-mib
         a_changes = {("--reserve-mib" if key == "--vram-reserve-mib" else key): value
                      for key, value in a_changes.items()}
@@ -850,7 +861,7 @@ def launch_dir() -> Path:
 
 def launch_name_of(s) -> str:
     """The name of the launch these settings make (Runner.name): its run config is launch/<name>.json."""
-    return S.slug(s.name or (s.model or "model") + "-" + S.context_label(s.context).lower())
+    return S.slug(s.name or (getattr(s, "custom_id", None) or s.model or "model") + "-" + S.context_label(s.context).lower())      # a custom build never shares the official build's launch profile
 
 
 def saved_launch_word(name: str) -> str | None:
@@ -1083,7 +1094,7 @@ class Runner:
         if shape:                                            # a Qwen4 model of its own shape: its engine is a separate component (strata_control/shape_engine.py)
             self.ensure_shape_engine(shape)
             return
-        self.emit("engine", "Checking the engine for this computer…")
+        self.emit("engine", "Checking the engine for this computerâ€¦")
         from strata_control import engine_component as ec
         root = Path(self.components_dir) if self.components_dir else None
         report = ec.status(root)
@@ -1101,9 +1112,9 @@ class Runner:
                 self.notices.append(blocked)
                 self.emit("engine", blocked, 100, level="warn")
                 return
-            self.emit("engine", stale + " Looking for a newer one…", 0, level="warn")
+            self.emit("engine", stale + " Looking for a newer oneâ€¦", 0, level="warn")
         else:
-            self.emit("engine", "No engine is installed yet. Getting the one for your graphics card…", 0)
+            self.emit("engine", "No engine is installed yet. Getting the one for your graphics cardâ€¦", 0)
         argv = self._cli("update", "--no-control", "--output", "jsonl")
         if feed:
             argv += ["--feed", feed]
@@ -1127,7 +1138,7 @@ class Runner:
                 tail.append(line)
                 continue
             if ev.get("event") == "progress":
-                self.emit("engine", f"Downloading the engine… {ev.get('percent', 0)}%", float(ev.get("percent", 0)))
+                self.emit("engine", f"Downloading the engineâ€¦ {ev.get('percent', 0)}%", float(ev.get("percent", 0)))
             elif ev.get("event") in ("phase", "waiting"):
                 if ev.get("phase") == "warn":
                     self.emit("engine", str(ev.get("message") or ""), level="warn")
@@ -1317,7 +1328,7 @@ class Runner:
         """The picture setting of this launch: the chosen one, or (nothing chosen) the default for this model and engine (catalog.picture_default)."""
         s = self.s
         if s.vision is None:
-            row = next((r for r in self.catalog.rows() if (r.family, r.model) == (s.family, s.model)), None)
+            row = pick_row(self.catalog.rows(), s)
             images = bool(row.images) if row is not None else False
             s.vision = ("on" if images else "off") if self.is_native_strata_family() else self.catalog.picture_default(images)
         return s.vision
@@ -1346,7 +1357,8 @@ class Runner:
             note = ("Pictures could not be switched on: this engine does not carry the picture reader, or this model cannot read pictures, "
                     "so it will answer text only.")
             if self.is_inkling():                            # 0221 APPTUI: the real reason, and the way to add it
-                note = ("Images will not work: no picture reader file (Inkling-2-Mini-Vision.strata, 0.64 GB) is installed for this model, so it answers text only. "
+                from strata_control import inkling_family
+                note = (f"Images will not work: no picture reader file ({inkling_family.VISION_FILE}, 0.64 GB) is installed for this model, so it answers text only. "
                         "`strata launch --vision on` downloads it, or put the file next to the model files.")
             self.notices.append(note)
             self.emit("model", note, 100, level="warn")
@@ -1408,10 +1420,12 @@ class Runner:
                 args.append("--set-default-data-dir")
         if s.model_path:
             p = Path(s.model_path)
-            if fam == "inkling-2-mini" and p.is_file():
-                args += ["--gguf-dir", str(p)]
+            if (fam == "inkling-2-mini" or s.custom_label) and p.is_file():
+                args += ["--gguf-dir", str(p)]                # a custom build names its one file (the folder may hold the official build too)
             else:
                 args += ["--gguf-dir", str(p if p.is_dir() else p.parent)]
+        if s.custom_label:                                # the person's own files, named: setup writes a run config of its own (strata-<family>custom-<name>.json), never the official one
+            args += ["--custom-label", s.custom_label]
         if self.feed:                                     # --feed / STRATA_UPDATE_FEED: setup reads the signed feed from there too
             args += ["--feed", str(self.feed)]
         if s.gpu_roles:
@@ -1423,7 +1437,7 @@ class Runner:
         if sys.platform == "darwin":
             # a Mac's setup (Control mode, strata_control/mac_fit.py) takes fewer options (no --kv, --gpu, speed projection)
             keep = {"--yes", "--no-start", "--family", "--model", "--context", "--vision", "--data-dir", "--gguf-dir", "--move-data",
-                    "--set-default-data-dir", "--feed", "--drafter", "--mtp", "--draft-vocab"}     # --drafter / --mtp: setup.py's Mac step fetches the draft layer only where the
+                    "--set-default-data-dir", "--feed", "--drafter", "--mtp", "--draft-vocab", "--custom-label"}     # --drafter / --mtp: setup.py's Mac step fetches the draft layer only where the
                                                                                   # start runs the MTP, and not after a Drafting Off (`--mtp off`)
             flags = ("--yes", "--no-start", "--move-data", "--set-default-data-dir")
             out, i = [], 0
@@ -1462,7 +1476,7 @@ class Runner:
         return []
 
     def installed_state(self) -> tuple[Path | None, dict | None]:
-        tag = self.catalog.tag_of(self.s.family, self.s.model)
+        tag = self.catalog.tag_of(self.s.family, self.s.model, self.s.custom_id)
         path = self.catalog.installed_config(tag)
         if path is None:
             return None, None
@@ -1481,7 +1495,7 @@ class Runner:
             return False
         try:
             if path is None:
-                path = self.catalog.installed_config(self.catalog.tag_of(s.family, s.model))
+                path = self.catalog.installed_config(self.catalog.tag_of(s.family, s.model, getattr(s, "custom_id", None)))
             return path is not None and read_config(path).get("mtp") is False
         except Exception:                                    # noqa: BLE001 - an unreadable config is setup's to report; nothing changes here
             return False
@@ -1527,7 +1541,7 @@ class Runner:
                 found = discovery.writable_beside(self._first_own_gguf())
                 return Path(found) if found else None
             if s.family and s.model:
-                path = self.catalog.installed_config(self.catalog.tag_of(s.family, s.model))
+                path = self.catalog.installed_config(self.catalog.tag_of(s.family, s.model, getattr(s, "custom_id", None)))
                 if path is not None:
                     from strata_control import discovery
                     found = discovery.footprint(read_config(path), path).data_dir
@@ -1578,7 +1592,7 @@ class Runner:
                 # the plan counts what setup fetches there, not the other copy (lane NET 4a)
                 path, desc, installed = None, None, False
         return modelstate.assess(self.catalog, s.family, s.model, vision=s.vision, model_path=s.model_path, data_dir=s.data_dir,
-                                 config=path, desc=desc, mtp=s.mtp, drafting=self.resolved_drafting(s.family), use_installed=installed)
+                                 config=path, desc=desc, mtp=s.mtp, drafting=self.resolved_drafting(s.family), use_installed=installed, custom_id=s.custom_id)
 
     def other_copy(self) -> Path | None:
         """The data folder of an installed copy of this model that this launch does not use, else None: another --data-dir was given, and the
@@ -1623,7 +1637,7 @@ class Runner:
         longer to read (about 8 more seconds per GB above 40 GB, at most 30 minutes). Automatic: nobody sets a variable for it."""
         gb = 0.0
         try:
-            row = next((r for r in self.catalog.rows() if r.family == self.s.family and r.model == self.s.model), None)
+            row = pick_row(self.catalog.rows(), self.s)
             gb = float(getattr(row, "download_gb", 0) or 0)
         except Exception:                                    # noqa: BLE001
             gb = 0.0
@@ -1667,7 +1681,7 @@ class Runner:
         data = Path(s.data_dir) if s.data_dir else (self.existing_data_dir() or cat.data_dir())
         models_dir = data / "models"
         job = {"folder": str(cat.model_folder(data, s.family, s.model)),
-               "total_gb": float(next((r.download_gb for r in cat.rows() if r.family == s.family and r.model == s.model), 0) or 0)}
+               "total_gb": float(getattr(pick_row(cat.rows(), s), "download_gb", 0) or 0)}
         try:
             setup_module = cat.strata.setup_module()
             if setup_module is not None and not s.model_path:
@@ -1695,7 +1709,7 @@ class Runner:
                                "and points this launch at it.", 0)
         title = f"{s.family} {s.model}"
         try:                                                 # the name on screen
-            title = next((r.title for r in self.catalog.rows() if r.family == s.family and r.model == s.model), title)
+            title = getattr(pick_row(self.catalog.rows(), s), "title", title)
         except Exception:                                    # noqa: BLE001 - a label only
             pass
         if sys.platform == "darwin" and not (cat.src / "strata_control" / "mac_fit.py").is_file():
@@ -1708,8 +1722,8 @@ class Runner:
             adopted = self.adopt_prepared_files("", chosen=True)
             if adopted is not None:
                 return adopted
-        self.emit("model", f"Preparing {title} from your model files…" if s.model_path else
-                  f"Getting {title} ready (a download may be large; it continues where it stopped if interrupted)…", 0)
+        self.emit("model", f"Preparing {title} from your model filesâ€¦" if s.model_path else
+                  f"Getting {title} ready (a download may be large; it continues where it stopped if interrupted)â€¦", 0)
         refused = self.beside_refused()
         if refused is not None:                              # lane NET item 5 (W9): the files stay, Strata's own go to the data folder
             from strata_control import discovery
@@ -1868,7 +1882,7 @@ class Runner:
             fam, model = cat.resolve(str(model), None if fam is None else str(fam))      # setup's own spelling (IQ2_XS, not iq2_xs)
         except Exception:                                    # noqa: BLE001
             pass
-        self.emit("model", "Preparing the model files for this graphics card (once, a few minutes; nothing is downloaded)…", 0)
+        self.emit("model", "Preparing the model files for this graphics card (once, a few minutes; nothing is downloaded)â€¦", 0)
         argv = [self.python, str(cat.src / "setup.py"), "--prepare-pack", str(pack), "--gguf-dir", str(model_dir),
                 "--family", str(fam), "--model", str(model)]
         env = self._env()
@@ -1904,7 +1918,7 @@ class Runner:
             return None
         _models, families, _ctx, _src = cat.tables()
         fam = families.get(s.family or "", {})
-        tag = cat.tag_of(s.family, s.model)
+        tag = cat.tag_of(s.family, s.model, getattr(s, "custom_id", None))
         data_dir = Path(s.data_dir) if s.data_dir else cat.data_dir()
         if s.model_path:
             model_dir = Path(s.model_path)
@@ -1937,7 +1951,7 @@ class Runner:
                     (pack_dir / "index.txt").exists() and (pack_dir / "tokenizer" / "vocab.json").exists()):
                 self.prepare_pack(model_dir, pack_dir, files)
         cfg, problems = adopt.plan(family=s.family, model=s.model, model_dir=model_dir, data_dir=data_dir, src=cat.src,
-                                   context=s.context or 32768, kv=s.kv, model_name=f"{fam.get('name', s.family)}-{s.model.lower()}", family_def=fam,
+                                   context=s.context or 32768, kv=s.kv, model_name=(custom_alias(s) if s.custom_id else f"{fam.get('name', s.family)}-{s.model.lower()}"), family_def=fam,
                                    log=cat.root / f"strata-{tag}.log", backend=backend,
                                    vram_gb=float(cat.computer().main_vram_gb or 0), notes=self.notices, pack_name=tag.lower(),
                                    drafting=s.drafting)
@@ -1950,6 +1964,9 @@ class Runner:
                               + "; ".join(problems) + ".",
                               "Use model files that were prepared on this computer already (folder + pack): for an Intel Arc card the steps are in docs/INTEL_ARC.md (the Terminal carries tools/iq_pack.py for the pack). Or install on a computer with an NVIDIA or AMD card.", 5)
         path = cat.root / f"strata-{tag}.json"
+        if s.custom_id:
+            from strata_cli.launch import custom
+            cfg.update(custom.run_config_keys(s, model_dir))
         adopt.write(path, cfg)
         self.notices.append("The downloader built into this Terminal sets up NVIDIA and AMD cards only (Intel Arc cards have a separate installer), so Strata wrote the "
                             f"run settings itself from the prepared model files already on this computer ({path.name}). No model files were downloaded.")
@@ -1996,6 +2013,8 @@ class Runner:
                 s.model_path = hold[0]["folder"]
             elif not plan.get("issues"):
                 s.model_path = models.import_target(s.model_path, plan)
+            if s.custom_label and not plan.get("issues"):     # --custom-label names these files as a custom build of the model that was named
+                self.name_custom_build(s.custom_label)
             return
         sel = plan.get("candidate_selection") or {}
         fam, model = sel.get("family"), sel.get("model")
@@ -2006,7 +2025,20 @@ class Runner:
                               "Choose the matching model in the list, or check that every shard is in the folder.", 5)
         s.family, s.model = fam, model
         s.model_path = models.import_target(s.model_path, plan)
+        if sel.get("custom") or s.custom_label:             # not a build Strata has tested: the person's own build, with a run config and a name of its own
+            label = self.name_custom_build(s.custom_label or sel.get("suggested_label") or Path(s.model_path).stem)
+            self.emit("model", f"These files are a custom build of {sel.get('family_title') or fam} (settings of {model}); it is listed as '{label}'.", None)
+            return
         self.emit("model", f"These files are {fam} {model}.", None)
+
+    def name_custom_build(self, label: object) -> str:
+        """The files in s.model_path are the person's own build of the family s.family: it gets the display name `label` and a run config of its own
+        (strata_cli/launch/custom.py); the official build of the same model is never touched. Drafting is Auto: a fine-tune keeps the base model's vocabulary,
+        so the drafter is used while it helps and the run falls back to plain decoding by itself."""
+        from strata_cli.launch import custom
+        s = self.s
+        custom.use_import(s, self.catalog, label)
+        return s.custom_label or ""
 
     # ---- 3. config and profile
     def resolved_drafting(self, family: str | None) -> str:
@@ -2118,7 +2150,7 @@ class Runner:
     def ensure_drafter(self, base_path: Path) -> None:
         """Fetch the DFlash2 drafter when this launch will use it and it is not here yet. Never stops the launch: if it cannot be had, the model
         starts with the MTP and the person is told (recommend, never force)."""
-        if self.is_native_strata_family():                   # Hy4-Flash (DFly2) and Inkling-2-Mini (DSpark) carry their drafter inside the model file
+        if self.is_native_strata_family():                   # Hy4-Flash carries its drafter (DFly2) inside the model file; Inkling-2-Mini's DFlash 2 file is fetched by setup and `setup --update` (setup.inkling_fetch_dflash2)
             return
         from strata_control import drafting, drafting_fetch
         want: dict = {}
@@ -2132,7 +2164,7 @@ class Runner:
                 return
             tuned = drafting.tuned_applies(want["backend"], want["model_name"], want["archs"], **sig)
             if drafting.needs_pack(**want, **sig):
-                self.emit("model", f"Downloading the DFlash2 drafter ({drafting.tuned_pack(drafting.tuned_variant(want['backend'], want['model_name'])).gb if tuned else drafting.DOWNLOAD_GB:g} GB, once)…", 0)
+                self.emit("model", f"Downloading the DFlash2 drafter ({drafting.tuned_pack(drafting.tuned_variant(want['backend'], want['model_name'])).gb if tuned else drafting.DOWNLOAD_GB:g} GB, once)â€¦", 0)
             else:                                            # S4: the drafter is on this computer (only the tuned file may still come, quietly): no size, no "downloading"
                 self.emit("model", "The DFlash2 drafter is ready.", 100)
 
@@ -2420,7 +2452,7 @@ class Runner:
                 done, planned = st.get("runs_done") or 0, st.get("runs_planned") or 0
                 pct = (100.0 * done / planned) if planned else None
                 left = st.get("minutes_left")
-                self.emit("tune", st.get("message") or "Measuring…", pct, speeds=st.get("speeds") or [],
+                self.emit("tune", st.get("message") or "Measuringâ€¦", pct, speeds=st.get("speeds") or [],
                           round=(done, planned), minutes_left=left)
             time.sleep(1.0)
         reader.join(timeout=3)
@@ -2536,7 +2568,7 @@ class Runner:
         c = row.get("choices") or {}
         title = None
         try:
-            title = next((r.title for r in self.catalog.rows() if r.family == c.get("family") and r.model == c.get("model")), None)
+            title = next((r.title for r in self.catalog.rows() if (r.custom and r.id == c.get("custom_id")) or (not c.get("custom_id") and not r.custom and r.family == c.get("family") and r.model == c.get("model"))), None)
         except Exception:                                    # noqa: BLE001
             title = None
         title = title or ("Your model files" if c.get("model_path") else row["name"])
@@ -2602,7 +2634,7 @@ class Runner:
         name, self._stop_own = self._stop_own, None
         if not name:
             return
-        self.emit("start", f"Stopping {name[7:]} first: it holds the graphics memory the model's preparation needs…", None)
+        self.emit("start", f"Stopping {name[7:]} first: it holds the graphics memory the model's preparation needsâ€¦", None)
         try:
             runtime.stop(name, timeout=120)
             acc.stop_tunnel(name)
@@ -2637,7 +2669,7 @@ class Runner:
         from strata_control import runtime
         from strata_control.profiles import ProfileError
         for pid in self._stop_first:
-            self.emit("start", f"Stopping {pid[7:]} so the new choices can use port {int(self.s.port)}…", None)
+            self.emit("start", f"Stopping {pid[7:]} so the new choices can use port {int(self.s.port)}â€¦", None)
             try:
                 runtime.stop(pid, timeout=120)
                 acc.stop_tunnel(pid)
@@ -2654,9 +2686,9 @@ class Runner:
         st = runtime.status(name)
         if st.get("state") in LEFTOVER_STATES:
             if st.get("state") in ("ready", "starting"):
-                self.emit("start", "A server for this preset is already running; restarting it with these choices…")
+                self.emit("start", "A server for this preset is already running; restarting it with these choicesâ€¦")
             else:
-                self.emit("start", "A server of this preset stopped earlier and was never cleared; clearing it before the start…")
+                self.emit("start", "A server of this preset stopped earlier and was never cleared; clearing it before the startâ€¦")
             try:
                 runtime.stop(name, timeout=120)
             except ProfileError as e:
@@ -2685,7 +2717,7 @@ class Runner:
                 except Exception:                            # noqa: BLE001
                     pass
                 raise Cancelled()
-            self.emit("start", f"Loading the model… {int(time.monotonic() - t0)} s", None)
+            self.emit("start", f"Loading the modelâ€¦ {int(time.monotonic() - t0)} s", None)
         if "e" in box:
             self.end_failed_start()
             raise LaunchError(f"The server could not start: {box['e']}", self.helper_gone_next(box["e"]) or _log_hint(self.config_path, box["e"]), 6)
@@ -2722,7 +2754,7 @@ class Runner:
             from serve.server import _component_exe, child_env
             exe = _component_exe(cfg["exe"], cfg)
             args = inkling_kind.engine_args(cfg, exe, announce=False)
-            self.emit("start", "Measuring whether drafting makes this model faster on this computer (two short runs; once for this setup)…", None)
+            self.emit("start", "Measuring whether drafting makes this model faster on this computer (two short runs; once for this setup)â€¦", None)
             inkling_probe.probe_run_config(cfg, exe, args, env=child_env(cfg), cwd=cfg.get("cwd"))
             _atomic_mod.write_text(self.config_path, json.dumps(cfg, indent=1))
         except Exception as e:                               # noqa: BLE001 - a measurement is never a reason to stop a launch
@@ -2894,7 +2926,7 @@ class Runner:
                 self.notices.append(missing + " The server is running on this computer meanwhile.")
                 self.emit("access", missing, level="warn")
             else:
-                self.emit("access", "Opening a Cloudflare quick tunnel…")
+                self.emit("access", "Opening a Cloudflare quick tunnelâ€¦")
                 tunnel, msg = acc.start_tunnel(self.profile, int(s.port))
                 if tunnel is None:
                     self.notices.append(msg)
@@ -2910,7 +2942,7 @@ class Runner:
     def row(self):
         """The catalog row of the chosen model (None for a model the list does not carry)."""
         s = self.s
-        return next((r for r in self.catalog.rows() if (r.family, r.model) == (s.family, s.model)), None)
+        return pick_row(self.catalog.rows(), s)
 
     def drafter_part(self) -> dict | None:
         """The DFlash2 drafter's row of the download plan, or None when nothing of it comes. ONE rule, the one the launch follows (ensure_drafter -> drafting_fetch.ensure_for), read from the
@@ -3035,8 +3067,9 @@ class Runner:
                          "Copy or link your pack there to use it as it is" +
                          (f"; only {gap['free_gb']:.0f} GB are free on that drive, so choose a bigger drive with --data-dir" if gap.get("free_gb") is not None and gap["free_gb"] < gap["gb"] else "") + ".")
             if any(p["kind"] == "mmproj" for p in parts):
+                from strata_control import inkling_family
                 reader_file = ("Hy4-Flash-Vision.strata" if self.is_hy4()
-                               else "Inkling-2-Mini-Vision.strata" if self.is_inkling()
+                               else inkling_family.VISION_FILE if self.is_inkling()
                                else "its mmproj file")
                 text += f" To skip the picture reader (the model then answers text only), add --vision off; or put {reader_file} next to your model files."
             if any(p["kind"] == "mtp" for p in parts):
@@ -3243,7 +3276,7 @@ class Runner:
             prev = read_config(launch_dir() / f"{self.name}.json")
             if not isinstance(prev, dict) or drafting.normalize(prev.get("drafting")) != "off":
                 return
-            path = self.catalog.installed_config(self.catalog.tag_of(s.family, s.model))
+            path = self.catalog.installed_config(self.catalog.tag_of(s.family, s.model, getattr(s, "custom_id", None)))
             if path is not None and read_config(path).get("drafting") is not None:
                 return
             s.drafting = "off"
@@ -3265,7 +3298,7 @@ class Runner:
             word = saved_launch_word(self.name)
             if word is None or word == "off" or modelstate.drafting_for_family(word, s.family) is None:
                 return
-            path = self.catalog.installed_config(self.catalog.tag_of(s.family, s.model))
+            path = self.catalog.installed_config(self.catalog.tag_of(s.family, s.model, getattr(s, "custom_id", None)))
             installed = read_config(path) if path is not None else {}
             if isinstance(installed, dict) and (installed.get("drafting") is not None or installed.get("mtp") is False):
                 return
@@ -3279,7 +3312,7 @@ class Runner:
         if self.is_hy4():
             return "Drafting: off" if str(self.s.drafting or "").strip().lower() == "off" else "Drafting: DFly2 (built into the model)"
         if self.is_inkling():
-            return "Drafting: off" if str(self.s.drafting or "").strip().lower() == "off" else "Drafting: DSpark Block-8 (built into the model)"
+            return "Drafting: off" if str(self.s.drafting or "").strip().lower() == "off" else "Drafting: DFlash 2 (a file beside the model)"
         if self.feed_without_draft_layer():                  # the model list says this model has no draft layer: setup fetches none and the engine starts without a drafter
             return drafting.summary_line(drafting.Decision("off", "off"))
         try:
@@ -3323,7 +3356,7 @@ class Runner:
             self.say_mtp_offline(base)
             self.check_cancel()
             self.check_saved_state_readable()
-            self.emit("config", "Writing this launch's settings…")
+            self.emit("config", "Writing this launch's settingsâ€¦")
             cfg = self.build_config(base)
             self.announce_key_written()
             self.ensure_profile(cfg)
