@@ -455,6 +455,33 @@ leaves this PC slower, or lets a screen write an old number back over a tuned co
   -31..44%). On the RAM side `--mmap-experts` is accepted by 0.1.69 and drops the 34.79 GiB arena (RAM free 2.6-3.8 ->
   **30.2 GB**) at 13K **312 tok/s prefill / 11.9 decode** against 800 / 34.9, and 55K 809 / 15.1 - it is a 3x slowdown,
   so the arena stays. The conversation cache (10 GB) is the only cheap RAM knob (`.orca\ab-mmapexperts.txt`).
+- **Qwen3.8 UD-Q2_0 speed + accuracy tuning pass (2026-12-07).** Isolated A/B across 14 variants on port 18082
+  with `STRATA_DECODE_TIMING=1` (`V0_ctrl`..`R3_pool16_int8` + 90K workload showdown) identified why prod had stalled
+  at ~43 tok/s: `--pcie-frac 0.00` disabled `STRATA_ADAPT_FETCH=2` (and `STRATA_PCIE_BALANCE=1`), 13 CPU workers left
+  7 E-cores idle (~24.6 GB/s), `STRATA_SM86_DOWN_WS` was off for UD-Q2_0's `down` types 20/42, and `STRATA_SPEC_PROB`
+  was off for sampled (`temp=1.0`) requests. Applied to `terminal/strata-ud-q2_0-tuned.json` (backup
+  `terminal/strata-ud-q2_0-tuned.json.bak-20261207-pre-opt`, root copy synced):
+  - Removed `--pcie-frac 0.00` (enables `STRATA_ADAPT_FETCH=2` + `STRATA_PCIE_BALANCE=1`, cache hit rate 42–53% → 58–74%).
+  - Added `--pool-workers 16 --host-core last` (8 P-cores + 8 E-cores, host on last E-core, 3 E-cores free for OS/CUDA;
+    CPU expert bandwidth 24.6 → 30.0 GB/s, 62 → 51 µs/expert; 15/17/19 workers measured slower).
+  - Upgraded `--kv q4_0` → `--kv int8` (full 8-bit K & V in 3.09 GiB pinned RAM, **2,203 slots**, `vram_free_mib` **1,544**,
+    0 warnings; ~38% lower KV KL, +4–6% faster prefill by skipping Q4 Hadamard rotation, and 90K draft acceptance 84.5% → 90.8%).
+  - Added env `STRATA_SM86_DOWN_WS=1` (bit-exact zero-spill sm_86 IQ4_NL/Q2_0 down kernels), `STRATA_ADAPT_NOWAIT=1`,
+    `STRATA_SPEC_PROB=1`, `STRATA_SPEC_MIN_TEMP=0.75`, `STRATA_SPEC_PROB_GATE=top` (exact `min(1, p/q)` distribution on
+    sampled requests, zero warning).
+  - Enabled `"reasoning_close_retry": true` and `"reasoning_loop_recovery": "recover"` (prevents empty `<think>` stops
+    and thinking loops for OpenCode/API clients).
+  - Ruled out by A/B: `STRATA_SPEC_COST=1` (under-drafted basalt-rt MTP), `STRATA_ARENA_PIN_GIB=18` (-15% decode),
+    `--pcie-frac 0.50` (PCIe-bound), `--pool-workers 19` (driver starvation), `--spec 6 --spec-min-p 0.5 --lookup-chain 4`.
+  - Same-day prod 18080 verification (`.orca/ab_opt_qwen38.py` + `.orca/bench-pack-ab.py` + 90K showdown):
+    - `ab_opt_qwen38.py`: decode median **43.85 → 50.70 tok/s (+15.6%)**, mean **43.32 → 50.40 (+16.3%)** —
+      code **46.7 → 53.7 (+15.0%)**, VI **38.5 → 46.1 (+19.7%)**, JSON **44.8 → 56.3 (+25.7%)**, 13K cache **39.8 → 49.2 (+23.6%)**,
+      55K cold **1,024.9 / 47.2 → 1,090.1 / 52.2 (+6.4% pf / +10.6% dec)**, 48K 3-Needle **3/3** (**1,081.1 / 44.4** vs 1,031.6 / 38.9).
+    - `bench-pack-ab.py`: 13K cold **843 / 36.0 → 870 / 39.0**, 13K cache first token **0.80 s → 0.56 s**,
+      follow-up **43.4 → 50.3 (+15.9%)**, 55K cold **1,036 / 44.5 → 1,077 / 48.3**.
+    - 90K context (88,420 tok): cold prefill **968.7 → 1,014.8 (+4.8%)**, cold decode **45.7 → 48.5 (+6.1%)**,
+      cached `temp=1.0` decode **41.7 → 49.4 (+18.5%)**, 5-fact synthesis + code **PASS**, `qa12` **12/12**, HumanEval-30 **28/30 (93.3%)**.
+    - Smoke: router 8081 & tailnet 8443 200, trusted Origin + `strata_mcp` 200, unknown Origin 403.
 - **Merged v0.2.28 + Control 0.1.75.2 (`209be8e61`, 2026-12-07).** App and Terminal 0.2.28, Control 0.1.75.2, upstream
   Qwen4 engine 0.1.75.1, Qwen/Inkling/Ling engines 0.1.73; **prod keeps `D:\GitHub\Strata-data\build-v035\strata.exe`
   (0.1.70)** because upstream's 0.1.70→0.1.73 Qwen3.8 changes add only opt-in `--deterministic` and a CPU pool watchdog
