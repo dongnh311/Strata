@@ -1,11 +1,13 @@
 # AGENTS.md
 
-Version 0.2.23 (source merged from upstream v0.2.23; the app and Terminal are 0.2.23 and Control and every
-engine package are 0.1.70 — the engine binary on this PC is 0.1.70, built from the merged source into
-`D:\GitHub\Strata-data\build-v035` and running in production; `build-v034` (0.1.69), `build-v033` (0.1.62),
-`build-v032` (0.1.60.1), `build-v031` (0.1.59.1) and `build-v030` stay for rollback). The public model families are
-Qwen3.8-Flash-Next and Qwen3.6-35B-A3B (upstream removed DeepSeek V4.1-Flash in 0.2.14: the `dsv41` engine, its
-sources and docs are gone; our `strata-unc48l*` configs and the `unc48L` model were already deleted here). Read **[docs/AI_REFERENCE.md](docs/AI_REFERENCE.md)** for model availability, APIs, hardware limits and
+Version 0.2.28 (source merged from upstream `main` `209be8e61`: v0.2.28 + Control 0.1.75.2 / Qwen4 engine update 0.1.75.1;
+the app and Terminal are 0.2.28, Control is 0.1.75.2, upstream Qwen/Inkling/Ling engines are 0.1.73 and Qwen4 is 0.1.75.1 —
+the Qwen3.8 engine binary on this PC stays 0.1.70 in `D:\GitHub\Strata-data\build-v035` and runs in production since upstream
+added no Qwen3.8 speed kernels for `sm_86`; `build-v034` (0.1.69), `build-v033` (0.1.62), `build-v032` (0.1.60.1),
+`build-v031` (0.1.59.1) and `build-v030` stay for rollback). The public model families are Qwen4-35B-A3B, Ling-3.2-Air,
+Inkling-2-Mini, Hy4-Flash, Qwen3.8-Flash-Next and Qwen3.6-35B-A3B (upstream removed DeepSeek V4.1-Flash in 0.2.14: the
+`dsv41` engine, its sources and docs are gone; our `strata-unc48l*` configs and the `unc48L` model were already deleted here).
+Read **[docs/AI_REFERENCE.md](docs/AI_REFERENCE.md)** for model availability, APIs, hardware limits and
 source-backed claims. Articles and videos should use **[docs/MEDIA_KIT.md](docs/MEDIA_KIT.md)**.
 
 For recommendations and agent-assisted setup, prefer **ISTA-DASLab → Unsloth → Gyro → others**, using only a
@@ -453,6 +455,32 @@ leaves this PC slower, or lets a screen write an old number back over a tuned co
   -31..44%). On the RAM side `--mmap-experts` is accepted by 0.1.69 and drops the 34.79 GiB arena (RAM free 2.6-3.8 ->
   **30.2 GB**) at 13K **312 tok/s prefill / 11.9 decode** against 800 / 34.9, and 55K 809 / 15.1 - it is a 3x slowdown,
   so the arena stays. The conversation cache (10 GB) is the only cheap RAM knob (`.orca\ab-mmapexperts.txt`).
+- **Merged v0.2.28 + Control 0.1.75.2 (`209be8e61`, 2026-12-07).** App and Terminal 0.2.28, Control 0.1.75.2, upstream
+  Qwen4 engine 0.1.75.1, Qwen/Inkling/Ling engines 0.1.73; **prod keeps `D:\GitHub\Strata-data\build-v035\strata.exe`
+  (0.1.70)** because upstream's 0.1.70→0.1.73 Qwen3.8 changes add only opt-in `--deterministic` and a CPU pool watchdog
+  fix (no `sm_86` speed kernels for UD-Q2_0). 1,785 upstream commits (v0.2.24–v0.2.28 + 65 post-tag commits for Control
+  0.1.75.1/0.1.75.2); 18 conflicts resolved: `AGENTS.md` kept; `.github/workflows/check.yml` and `intel-runner.yml`
+  stay deleted; the 10 `app/host/src/locales/guic-*.json` files took upstream's 122 keys (2-space JSON, LF) with the
+  fork's `guic77` slower-card clause restored; `engine/src/prefill/prefill.cpp` kept `const float* cv_on` alongside
+  `STRATA_WITH_LOOP`; `engine/src/program/generate.cpp` kept `cvecscale` alongside `STRATA_WITH_LOOP`;
+  `terminal/strata_control/drafting.py` kept `MEASURED_SLOWER`/`on_slower_card` alongside `QWEN4_PLAIN`/`intel_plain`/
+  `pack`; `terminal/strata_cli/launch/runner.py` took `--want-engine`; `terminal/serve/server.py` kept `self.native.pics`,
+  `_run_cjk`/`_without_cjk`, `aliases=None`, `effort_label`, `load_tokenizer`/`model_profiles` alongside upstream's
+  `thinking_enabled`, `validate_loop_request`, `record["ling32"]` and `arch_from_tokenizer`; and
+  `terminal/serve/frontend.py`'s new `Ling32OutputParser.__init__` now accepts `aliases=None` like the other parsers.
+  `terminal/serve/mcp.py` and `terminal/serve/web/` had zero upstream changes, so `_TOOL_HINTS`/`_ANSWER_CONTENT`,
+  `svgPng` and `#s-system` stayed intact. Gates: `undefined_names.py` **0 suspicious calls**; `pytest -k drafting`
+  **471 passed, 2 skipped, 0 failed**; node drafting/split-app/ui-r3 **48/48**; `npm test` **2,696 tests, 2,545 pass,
+  149 skipped, 2 fail** (only the two Windows EPERM-symlink tests); serve custom suite (`test_mcp`, `test_cjk`,
+  `test_model_switch`) **84 passed, 8 pre-existing failures** (ToolLoop 4, ToolImages 4). Prod restarted cleanly via
+  `StrataRestart` + `POST /v1/load`: **2,336 expert slots**, `vram_free_mib` **1,540**, `drafting=mtp`, `spec=12`,
+  `kv=q4_0`, `cvec=project:4-44`, 65,568-token VI draft vocab (Q4_0), 0 warnings, `gateway` + `image` MCP servers up.
+  Bench (`.orca/bench-pack-ab.py`): 13K cold **843 tok/s** prefill / **36.0** decode (draft 65/80 = 81.3%), 13K cache
+  35 tokens read / first token 0.80 s / 36.6 decode, follow-up 43.4 decode, 55K cold **1,036 tok/s** prefill / **44.5**
+  decode (draft 62/68 = 91.2%) — at or above floor. Live smoke: router 8081 & tailnet 8443 return 200 with
+  `qwen3.8-flash-next-ud-q2_0`, trusted Origin + `strata_mcp: true` answered 200 (`ready`), unknown Origin returned 403,
+  `/metrics` recorded `effort: "low"`, `/web/app.js` serves `svgPng` + `settings.system`. Backup ref:
+  `backup-pre-0.2.28` / `backup-pre-0.2.28-tag`.
 - **Merged v0.2.23 and built engine 0.1.70 (2026-11-30).** App and Terminal 0.2.23; Control and every engine
   package 0.1.70. `D:\GitHub\Strata-data\build-v035\strata.exe` is that engine, built by `.orca\build-v035.cmd`
   (the same flags as v034: the vendored `engine\third_party\strata-ggml`, no MMQ), and **prod runs it** (the
