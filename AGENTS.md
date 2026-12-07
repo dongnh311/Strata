@@ -619,15 +619,18 @@ leaves this PC slower, or lets a screen write an old number back over a tuned co
   Q2_0 with the same bench: 816 / 1003 and 48.6-55.7. A merge must keep or beat these. A number that went down means the
   merge changed behaviour: find the line that did it, fix or revert it, then merge again. Never ship "everything broke".
   On engine 0.1.60.1 (2026-11-16, `build-v032`) UD-Q2_0 measured 802 (13K cold), **1006** (55K cold) and **902-907
-  prefill / 46.8-49.4 decode at 236K** - the long row is above 0.1.59.1's 825.6 / 46.9, and the 13K 802 is inside the
-  IQ1_M band, so the floor stands.
-- **How to check, in order:** `python -m pytest terminal/tests/terminal -k drafting` - **0 failed** is the bar now (2026-11-30:
-  453 passed, 2 skipped; the old `coder-iq1_m` / `test_the_names_the_setups_write` failures are gone and the two
+  prefill / 46.8-49.4 decode at 236K**.
+  **Current production floor (2026-12-07, UD-Q2_0 + engine 0.1.70 + `--kv int8` + `ADAPT_FETCH=2` + `pool-workers 16 --host-core last` + `SM86_DOWN_WS=1` + `SPEC_PROB`):**
+  `bench-pack-ab.py` 13K cold **870** pf / **39.0** dec, 13K cache first token **0.56 s**, follow-up **50.3**, 55K cold **1,077** pf / **48.3** dec;
+  `ab_opt_qwen38.py` decode median **50.7 tok/s** (code 53.7, VI 46.1, JSON 56.3, 13K cache 49.2, 55K cold 1,090 / 52.2);
+  90K context (88,420 tok): cold **1,014.8** pf / **48.5** dec, cached `temp=1.0` **49.4** dec (draft 90.8%).
+- **How to check, in order:** `python -m pytest terminal/tests/terminal -k drafting` - **0 failed** is the bar now (2026-12-07:
+  471 passed, 2 skipped; the old `coder-iq1_m` / `test_the_names_the_setups_write` failures are gone and the two
   SYCL-mount skips are this PC's layout); `node --test
   tests/drafting.test.mjs tests/split-app.test.mjs tests/ui-r3.test.mjs` in `app/host` - all green (48/48 on
-  2026-11-30); full `npm test` in `app/host` - only the two EPERM-symlink failures (chat-shell #4783, model-directory;
+  2026-12-07); full `npm test` in `app/host` - only the two EPERM-symlink failures (chat-shell #4783, model-directory;
   Windows permission, not the code) may stay, nothing new; then restart the engine,
-  run `.venv\Scripts\python.exe .orca\bench-pack-ab.py strata-ud-q2_0-tuned.json`, and send one chat call with
+  run `.venv\Scripts\python.exe .orca\bench-pack-ab.py terminal\strata-ud-q2_0-tuned.json`, and send one chat call with
   `Origin: http://127.0.0.1:8081` and `"strata_mcp": true` - it must answer; an unknown origin must still get a 403.
 - **The rule for the next custom change:** put every local speed or behaviour change in one place (Python's table or the
   run config), let the app read it from Control, and write it here. Never a third copy a merge can silently drop — that
@@ -661,26 +664,36 @@ A merge is done only when every box is checked. Skip nothing because "it probabl
 - [ ] `python .orca/undefined_names.py terminal/serve terminal/strata_control terminal/strata_cli` — 0 suspicious calls. A merge that keeps a
       call and drops its `def` compiles clean and only fails at runtime: `63cf42a5` (v0.2.10) dropped `mcp_note`
       and `/v1/messages` + server-side MCP raised `NameError`.
-- [ ] `python -m pytest terminal/tests/terminal -k drafting` - 0 failed is the bar (2026-11-26: 450 passed, 2 skipped).
+- [ ] `python -m pytest terminal/tests/terminal -k drafting` - 0 failed is the bar (2026-12-07: 471 passed, 2 skipped).
 - [ ] `cd app/host && node --test tests/drafting.test.mjs tests/split-app.test.mjs tests/ui-r3.test.mjs` — all green.
 - [ ] `cd app/host && npm test` — only the two EPERM-symlink failures (chat-shell #4783, model-directory);
       nothing new.
-- [ ] Re-read the tuned run configs — a merge or a Models-screen Save can write old numbers back:
-      `strata-ud-iq1_m.json` keeps `drafting:"mtp"`, `--vram-reserve-mib 1472`, conversation cache
-      10078/6/8000/1536, `expert_profile_save`, `trusted_origins`, `allowed_hosts`, and `env`
-      `STRATA_EXPDEC=1 STRATA_PLE_AUTO_MMAP=1 STRATA_PCIE_BALANCE=1` (and, since 2026-11-26, `STRATA_PF_SMALL=0`);
-      `strata-q2_0-v144-refusal.json` unchanged apart from upstream-needed fields.
-- [ ] Kill ALL `strata.exe` / `strata-vision.exe` / `serve/server.py` first (duplicates once cut the expert cache
-      to 1083 slots and decode to ~15 tok/s — that was NOT a merge regression). `nvidia-smi` must show ~12 GB free
-      before starting exactly one server.
-- [ ] Start the production config on 18080, wait for `/v1/models`, then check `/metrics`: correct model id,
-      `drafting=mtp`, `spec=12`, expert slots at the full count for that pack (UD-IQ1_M ~2210; Q2_0 **2,336** on
-      0.1.70, 2337 on 0.1.69, 2422 on 0.1.62-0.1.60.1), `vram_free_mib` ~1464–1669, no "below 1024 MiB" line in
-      the log, and no `small expert cache` line with `STRATA_PF_SMALL=0` set. A router-driven restart can size the
-      cache while the old CUDA context still holds VRAM (2,219 slots): unload and load again with the GPU quiet.
-- [ ] `.venv\Scripts\python.exe .orca\bench-pack-ab.py <prod-config>` — compare against the floor numbers above
-      (and the Q2_0 row). A number that went down means the merge changed behaviour: find the line, fix or
-      revert it, re-merge. Never ship "everything broke".
+- [ ] Re-read the tuned production config (`terminal/strata-ud-q2_0-tuned.json`, synced to root `strata-ud-q2_0-tuned.json`)
+      — a merge or a Models-screen Save can write old numbers back. It MUST keep:
+      - `drafting: "mtp"`, `--mtp D:\GitHub\Strata-data\mtp\basalt-rt`, `--mtp-q4 all`,
+        `--mtp-draft-vocab D:\GitHub\Strata-data\mtp\draft_vocab-vi-en-code.bin`
+      - **NO `--pcie-frac 0.00`** (must stay auto so `STRATA_ADAPT_FETCH=2` + `STRATA_PCIE_BALANCE=1` run)
+      - `--kv int8` (full 8-bit K & V, NOT `q4_0`), `--kv-resident 32768`, `--max-context 262144`
+      - `--pool-workers 16`, `--host-core last` (do NOT drop back to 13 or raise to 19)
+      - `--vram-reserve-mib 1472`, conversation cache `10078 / 6 / 8000 / 1536`, `vram_elastic: true`, GPU elastic `vision`
+      - `expert_profile_save`, `trusted_origins`, `allowed_hosts`, `system_prompt`, `strip_cjk: true`,
+        `reasoning_close_retry: true`, `reasoning_loop_recovery: "recover"`
+      - `env`: `STRATA_EXPDEC=1`, `STRATA_PLE_AUTO_MMAP=1`, `STRATA_PCIE_BALANCE=1`, `STRATA_PF_SMALL=0`,
+        `STRATA_SM86_DOWN_WS=1`, `STRATA_ADAPT_NOWAIT=1`, `STRATA_SPEC_PROB=1`, `STRATA_SPEC_MIN_TEMP=0.75`,
+        `STRATA_SPEC_PROB_GATE=top` (keep `STRATA_SPEC_PROB_GATE=top` so sampled output distribution stays exact;
+        do NOT add `STRATA_SPEC_COST=1`, `STRATA_ADAPT_OVERLAP=1`, or `STRATA_ARENA_PIN_GIB`).
+- [ ] Restart cleanly via `schtasks /run /tn "\StrataRestart"` + `POST http://127.0.0.1:8081/v1/load` (or kill ALL
+      `strata.exe` / `strata-vision.exe` / `serve/server.py` first; duplicates once cut the expert cache to 1083 slots
+      and decode to ~15 tok/s). `nvidia-smi` must show ~12 GB free before loading.
+- [ ] Wait for `/v1/models` on 18080, then check `/metrics` and `qwen-engine.log`: `model=qwen3.8-flash-next-ud-q2_0`,
+      `drafting=mtp`, `spec=12`, `kv=int8`, `pool_workers=16`, `pcie_frac` auto (`0.15` start), expert slots **~2,203**
+      (on 0.1.70 + `--kv int8`), `vram_free_mib` **~1,544**, `cvec=project:4-44`, `draft head over 65568 tokens` (Q4_0),
+      `STRATA_ADAPT_FETCH=2`, `sm86-down-ws` (types 20 & 42), `STRATA_SPEC_PROB` (`top gate`), and ZERO `below 1024 MiB`,
+      `small expert cache`, or `distribution is off` warnings. A router-driven restart can size the cache while the old
+      CUDA context still holds VRAM: unload and load again with the GPU quiet.
+- [ ] `.venv\Scripts\python.exe .orca\bench-pack-ab.py terminal\strata-ud-q2_0-tuned.json` — compare against the 2026-12-07
+      floor above (13K ~870/39, cache TTFT ~0.56 s, follow ~50, 55K ~1,077/48). A number that went down means the merge
+      changed behaviour: find the line, fix or revert it, re-merge. Never ship "everything broke".
 - [ ] One chat call through the router with `Origin: http://127.0.0.1:8081` and `"strata_mcp": true` — must
       answer; an unknown origin must still get 403.
 - [ ] Router on 8081 and `https://pc-dik-win.tail1b3f7b.ts.net:8443/` both answer 200; `/v1/models` shows the

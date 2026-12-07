@@ -438,3 +438,33 @@ Xem đầy đủ: `strata.exe --help` (146 flag) và `python serve/server.py --h
   `trusted_origins` + `allowed_hosts` y nguyên sang `strata-ud-iq1_m.json`; test: origin `http://127.0.0.1:8081` gọi MCP → OK,
   origin lạ → 403 đúng luật.
 - Ghi nhớ: 139K token một prompt = 147 s đọc lạnh dù config chuẩn — vẫn phải giữ session < 32K, `/compact` sớm.
+
+---
+
+## 13. UD-Q2_0 (2026-12-07, sau merge v0.2.28): tối ưu cả tok/s lẫn độ chính xác
+
+Áp dụng cho **`terminal/strata-ud-q2_0-tuned.json`** (và bản sync ở root `strata-ud-q2_0-tuned.json`; backup: `terminal/strata-ud-q2_0-tuned.json.bak-20261207-pre-opt`), engine `build-v035` (`0.1.70`), đo bằng `STRATA_DECODE_TIMING=1` trên 14 biến thể A/B cô lập ở cổng `18082`.
+
+### Quy tắc bắt buộc phải giữ (không revert về bản cũ 29/10)
+
+| Mục | Giá trị chuẩn hiện tại | Vì sao (đã A/B) |
+|---|---|---|
+| `--pcie-frac` | **KHÔNG đặt `0.00`** (để `auto`) | Khác với engine 0.1.52 hồi tháng 10: từ 0.1.60+, `auto` kích hoạt **`STRATA_ADAPT_FETCH=2`** (nạp expert miss từ PCIe thẳng vào VRAM cache) + `STRATA_PCIE_BALANCE=1`, nâng expert hit rate từ **42–53% → 58–74%**. Đặt `0.00` làm mất +8–17% decode! |
+| `--pool-workers` & `--host-core` | **`--pool-workers 16 --host-core last`** | 8 P-core + 8 E-core cho CPU pool (host chạy trên E-core cuối, chừa 3 E-core cho Windows/CUDA): băng thông CPU pool tăng **24.6 → 30.0 GB/s** (62 → 51 µs/expert). Đã đo 13, 15, 17, 19 worker đều chậm hơn (19 worker làm đói driver → tụt còn 39 tok/s). |
+| `--kv` | **`--kv int8`** (`--kv-resident 32768`) | Thay `--kv q4_0`: nâng cả K & V lên 8-bit đầy đủ (3.09 GiB RAM cho 262K, **2,203** expert slots, `vram_free_mib` **1,544**, 0 cảnh báo). Giảm KL KV ~38%, kéo draft accept ở 90K từ 84.5% → **90.8%**, và **prefill nhanh thêm +4–6%** do bỏ bước xoay Hadamard 4-bit. |
+| `env` kernel & draft | `STRATA_SM86_DOWN_WS=1`, `STRATA_ADAPT_NOWAIT=1`, `STRATA_SPEC_PROB=1`, `STRATA_SPEC_MIN_TEMP=0.75`, **`STRATA_SPEC_PROB_GATE=top`** | `SM86_DOWN_WS=1`: kernel sm_86 zero-spill bit-exact đúng cho `down` type 20 (`IQ4_NL`) & 42 (`Q2_0`) của UD-Q2_0. `SPEC_PROB=1` + `MIN_TEMP=0.75` + `GATE=top`: speculative sampling chuẩn xác 100% phân phối đích cho request sampled (`temp=1.0` webchat/OpenCode), tăng +15–19% sampled decode. |
+| Server reliability | `"reasoning_close_retry": true`, `"reasoning_loop_recovery": "recover"` | Chặn lỗi API/OpenCode trả rỗng khi dừng giữa `<think>` và thoát vòng lặp suy luận vô tận. |
+
+### Đòn đã A/B và LOẠI BỎ (không thêm lại)
+
+- `STRATA_SPEC_COST=1`: cắt cửa sổ draft quá sớm với MTP `basalt-rt`, làm tụt tốc độ.
+- `STRATA_ARENA_PIN_GIB=18`: tụt ~15% decode (cần giữ full 27 GiB pinned cho PCIe DMA).
+- `--pcie-frac 0.50`: nghẽn băng thông PCIe 24 GB/s (GPU wait vọt 19 → 36 ms).
+- `--pool-workers 19`: đói core cho Windows/driver CUDA (`adapt join` tăng gấp 3×).
+- `--spec 6 --spec-min-p 0.5 --lookup-chain 4`: tăng thời gian verify hơn số token chấp nhận thêm.
+
+### Kết quả đo trên production `18080` (2026-12-07)
+
+- **`ab_opt_qwen38.py`:** decode median **43.85 → 50.70 tok/s (+15.6%)**, mean **43.32 → 50.40 (+16.3%)** (code **53.7**, VI **46.1**, JSON **56.3**, 13K cache **49.2**, 55K cold **1,090.1 pf / 52.2 dec**, 48K 3-Needle **3/3**).
+- **`bench-pack-ab.py`:** 13K cold **870 / 39.0**, 13K cache TTFT **0.56 s**, follow-up **50.3**, 55K cold **1,077 / 48.3**.
+- **90K context (88,420 tok):** cold **1,014.8 pf / 48.5 dec**, cached `temp=1.0` **49.4 dec (+18.5%)**, draft accept **90.8%**, `qa12` **12/12**, HumanEval-30 **28/30 (93.3%)**.
