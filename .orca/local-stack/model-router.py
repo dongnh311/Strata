@@ -375,9 +375,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _route(self, body):
-        """Forward to whichever model is currently loaded on 18080; NEVER auto-switch per request."""
+        """Forward to whichever model is currently loaded on 18080; NEVER auto-switch per request.
+
+        Rewrites `model` in JSON request bodies to the active engine's model id so clients
+        configured with another local model name (e.g. qwen3.8 while qwen4 is loaded) are
+        answered directly by whichever model is currently in RAM.
+        """
+        req_obj = None
         try:
-            name = json.loads(body.decode("utf-8", "replace") or "{}").get("model", "")
+            req_obj = json.loads(body.decode("utf-8", "replace") or "{}")
+            name = req_obj.get("model", "") if isinstance(req_obj, dict) else ""
         except Exception:
             name = ""
         if pick(name) is None:
@@ -386,15 +393,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                                   "use %s" % (name, ", ".join(known_ids()))}})
             return
         cur = detect_active() or _active
-        if cur:
-            self._proxy(QWEN_PORT, qwen_key(cur), body)
-            return
-        # Cold start only if nothing is loaded yet on 18080
-        if not ensure("qwen38"):
-            self._json(503, {"error": {"type": "router",
-                                       "message": "no model loaded and default failed to start; see model-router.log"}})
-            return
-        self._proxy(QWEN_PORT, qwen_key(_active), body)
+        if not cur:
+            # Cold start only if nothing is loaded yet on 18080
+            if not ensure("qwen38"):
+                self._json(503, {"error": {"type": "router",
+                                           "message": "no model loaded and default failed to start; see model-router.log"}})
+                return
+            cur = _active or "qwen38"
+        active_id = id_for(cur)
+        if isinstance(req_obj, dict) and req_obj.get("model") != active_id:
+            req_obj["model"] = active_id
+            body = json.dumps(req_obj, ensure_ascii=False).encode("utf-8")
+        self._proxy(QWEN_PORT, qwen_key(cur), body)
 
     def do_OPTIONS(self):
         self.send_response(204)
