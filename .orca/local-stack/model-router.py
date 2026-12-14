@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""model-router v1.2: one OpenAI/Anthropic endpoint in front of the local qwen engine.
+"""model-router v1.3: one OpenAI/Anthropic endpoint in front of local Strata models.
 
-A request's `model` field must name the qwen family ("qwen" or "ornith"); anything
-that still asks for DeepSeek ("deepseek", "ds41") gets a clear 404 - the model and
-its preset were removed from this machine on 2026-10-29, they must not silently
-route to the wrong engine. Empty or placeholder names stay on the active engine
-(the page sends its current model once /health has answered).
+Supports exclusive single-GPU switching on port 18080 ONLY via explicit POST /v1/load
+(Webchat dropdown or manual load call) between:
+  - qwen3.8-flash-next-ud-q2_0 (terminal/strata-ud-q2_0-tuned.json)
+  - qwen4-35b-a3b-ud-iq4_xs    (terminal/strata-qwen4-35b-a3b-ud-iq4_xs.json)
 
-The web page (served from the checkout by this router) lists its models from
-/metrics; POST /v1/load answers with {"restart": true} to bounce the engine after
-a config change without a second model to switch through.
+Normal inference requests (/v1/chat/completions, /v1/messages, etc.) NEVER trigger a
+model switch: whichever model is currently loaded on 18080 answers (cold-starting the
+default model only if nothing is loaded yet). DeepSeek ("deepseek", "ds41", "dsv41")
+still returns 404.
 Logs to %LOCALAPPDATA%\\strata-stack\\model-router.log
 """
 import http.client
@@ -25,25 +25,42 @@ from pathlib import Path
 
 HOME = Path(r"D:\GitHub\Strata")
 STACK = Path(os.environ.get("LOCALAPPDATA", r"C:\Users\ADMIN\AppData\Local")) / "strata-stack"
-# 0.2.16 moved serve/ under terminal/: keep one rule for the server and the page it serves.
 SERVE_DIR = HOME / "terminal" / "serve"
 if not SERVE_DIR.is_dir():
-    SERVE_DIR = HOME / "serve"                   # the layout before 0.2.16
+    SERVE_DIR = HOME / "serve"
 WEB_DIR = SERVE_DIR / "web"
 LOG = STACK / "model-router.log"
 VENV_PY = HOME / ".venv" / "Scripts" / "python.exe"
-QWEN_CFG = HOME / "terminal" / "strata-ud-q2_0-tuned.json"
-if not QWEN_CFG.is_file():                       # the layout before the 0.2.22 adoption moved it into terminal/
-    QWEN_CFG = HOME / "strata-ud-q2_0-tuned.json"
+
+QWEN38_CFG = HOME / "terminal" / "strata-ud-q2_0-tuned.json"
+if not QWEN38_CFG.is_file():
+    QWEN38_CFG = HOME / "strata-ud-q2_0-tuned.json"
+QWEN4_CFG = HOME / "terminal" / "strata-qwen4-35b-a3b-ud-iq4_xs.json"
+
 QWEN_PORT = 18080
-QWEN_ID = "qwen3.8-flash-next-ud-q2_0"
+QWEN38_ID = "qwen3.8-flash-next-ud-q2_0"
+QWEN4_ID = "qwen4-35b-a3b-ud-iq4_xs"
+QWEN_ID = QWEN38_ID  # backwards-compat default
 PORT = int(os.environ.get("MODEL_ROUTER_PORT", "8081"))
 NO_WINDOW = 0x08000000
 
+MODELS = {
+    "qwen38": {
+        "id": QWEN38_ID,
+        "cfg": QWEN38_CFG,
+        "log": STACK / "qwen-serve.log",
+    },
+    "qwen4": {
+        "id": QWEN4_ID,
+        "cfg": QWEN4_CFG,
+        "log": STACK / "qwen4-serve.log",
+    },
+}
+
 _lock = threading.Lock()
 _switch_lock = threading.Lock()
-_active = None
-_switching = None            # {"phase": ..., "from": ..., "to": ...} while a /v1/load runs
+_active = None               # "qwen38" | "qwen4" | None
+_switching = None            # {"phase": ..., "from": ..., "to": ...} while a switch runs
 _last_metrics = {}           # port -> last good /metrics JSON (served while switching)
 _last_status = {}            # port -> last good /v1/status JSON
 
@@ -54,11 +71,34 @@ def log(msg):
         f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
 
 
-def qwen_key():
-    try:
-        return json.loads(QWEN_CFG.read_text(encoding="utf-8")).get("api_key")
-    except Exception:
-        return None
+def available_keys():
+    keys = ["qwen38"]
+    if QWEN4_CFG.is_file():
+        keys.append("qwen4")
+    return keys
+
+
+def cfg_for(key=None):
+    k = key or _active or "qwen38"
+    return (MODELS.get(k) or MODELS["qwen38"])["cfg"]
+
+
+def id_for(key=None):
+    k = key or _active or "qwen38"
+    return (MODELS.get(k) or MODELS["qwen38"])["id"]
+
+
+def qwen_key(key=None):
+    for cand in ([key] if key else []) + [_active, "qwen38", "qwen4"]:
+        if not cand or cand not in MODELS:
+            continue
+        try:
+            k = json.loads(MODELS[cand]["cfg"].read_text(encoding="utf-8")).get("api_key")
+            if k:
+                return k
+        except Exception:
+            pass
+    return None
 
 
 def listening(port):
@@ -83,20 +123,43 @@ def fetch_json(port, key, path, method="GET", body=None, timeout=60):
 
 def backend_status(port, key=None):
     try:
-        code, st = fetch_json(port, key, "/v1/status", timeout=5)
+        code, st = fetch_json(port, key or qwen_key(), "/v1/status", timeout=5)
         return st if code == 200 else None
     except Exception:
         return None
 
 
-def ready():
-    st = backend_status(QWEN_PORT, qwen_key())
-    return bool(st and st.get("loaded"))
+def classify_running_model(model_str):
+    m = (model_str or "").lower()
+    if "qwen4" in m or "35b-a3b" in m or "iq4_xs" in m:
+        return "qwen4"
+    if m:
+        return "qwen38"
+    return None
 
 
 def detect_active():
     """The router can be restarted while an engine stays up."""
-    return "qwen" if (listening(QWEN_PORT) and ready()) else None
+    if not listening(QWEN_PORT):
+        return None
+    st = backend_status(QWEN_PORT)
+    if st and st.get("loaded"):
+        cur = ((st.get("models") or {}).get("current")) or st.get("model") or ""
+        return classify_running_model(cur) or "qwen38"
+    try:
+        code, h = fetch_json(QWEN_PORT, None, "/health", timeout=3)
+        if code == 200 and h.get("loaded"):
+            return classify_running_model(h.get("model")) or "qwen38"
+    except Exception:
+        pass
+    return None
+
+
+def ready(expected_key=None):
+    cur = detect_active()
+    if not cur:
+        return False
+    return True if expected_key is None else (cur == expected_key)
 
 
 def active_port():
@@ -108,27 +171,29 @@ def active_port():
 
 def current_id():
     st = _last_status.get(QWEN_PORT) or {}
-    return ((st.get("models") or {}).get("current")) or (QWEN_ID if _active else None)
+    cur = ((st.get("models") or {}).get("current")) or st.get("model")
+    if cur:
+        return cur
+    return id_for(_active) if _active else None
 
 
 def known_ids():
-    avail = []
+    avail = [MODELS[k]["id"] for k in available_keys()]
     for n in ((((_last_status.get(QWEN_PORT) or {}).get("models") or {}).get("available")) or []):
         if isinstance(n, str) and n not in avail:
             avail.append(n)
-    if QWEN_ID not in avail:
-        avail.append(QWEN_ID)
     return avail
 
 
 def merged_models(backend=None):
     bm = dict(backend or {})
-    avail = [n for n in (bm.get("available") or []) if isinstance(n, str)]
-    if QWEN_ID not in avail:
-        avail.append(QWEN_ID)
+    avail = [MODELS[k]["id"] for k in available_keys()]
+    for n in (bm.get("available") or []):
+        if isinstance(n, str) and n not in avail:
+            avail.append(n)
     cur = bm.get("current")
-    if _active == "qwen" and not cur:
-        cur = QWEN_ID
+    if _active and not cur:
+        cur = id_for(_active)
     return {"current": cur, "available": avail,
             "switching": _switching if _switching else bm.get("switching"),
             "last_error": bm.get("last_error")}
@@ -156,90 +221,85 @@ def kill_port(port):
         time.sleep(1)
 
 
-def start_qwen():
-    out = open(STACK / "qwen-serve.log", "ab")
+def start_model(target):
+    entry = MODELS[target]
+    out = open(entry["log"], "ab")
     subprocess.Popen([str(VENV_PY), str(SERVE_DIR / "server.py"), "--engine", "strata",
-                      "--config", str(QWEN_CFG), "--port", str(QWEN_PORT)],
+                      "--config", str(entry["cfg"]), "--port", str(QWEN_PORT)],
                      cwd=str(HOME), stdin=subprocess.DEVNULL, stdout=out, stderr=out,
                      creationflags=NO_WINDOW)
-    log("started qwen on %d" % QWEN_PORT)
+    log("started %s (%s) on %d" % (target, entry["id"], QWEN_PORT))
 
 
-def wait_ready(seconds=420):
+def wait_ready(target, seconds=420):
     t0 = time.time()
     while time.time() - t0 < seconds:
-        if ready():
+        if ready(target):
             return True
         time.sleep(2)
     return False
 
 
-def ensure(restart=False):
-    """Make qwen the one loaded model. Serialized; `restart` bounces the engine."""
+def ensure(target=None, restart=False):
+    """Make `target` the one loaded model on 18080. Serialized; stops any other model first."""
     global _active
     with _lock:
-        if ready():
-            if not restart and _active == "qwen":
-                return True
-            log("restart: stopping qwen on %d" % QWEN_PORT)
+        cur = detect_active()
+        if cur:
+            _active = cur
+        want = target or _active or "qwen38"
+        if want not in MODELS or not MODELS[want]["cfg"].is_file():
+            want = "qwen38"
+        if cur == want and not restart:
+            return True
+        if cur is not None:
+            log("switching/restarting: stopping %s on %d (for %s)" % (cur, QWEN_PORT, want))
             kill_port(QWEN_PORT)
             _active = None
+            _last_metrics.pop(QWEN_PORT, None)
+            _last_status.pop(QWEN_PORT, None)
         elif listening(QWEN_PORT):
-            log("qwen listens but is not loaded: restarting it")
+            log("port %d listens but is not loaded: restarting for %s" % (QWEN_PORT, want))
             kill_port(QWEN_PORT)
-        log("starting qwen (cold start)")
-        start_qwen()
-        ok = wait_ready()
+        log("starting %s (cold start)" % want)
+        start_model(want)
+        ok = wait_ready(want)
         if ok:
-            _active = "qwen"
-            log("qwen ready")
+            _active = want
+            log("%s ready (%s)" % (want, MODELS[want]["id"]))
         else:
-            log("qwen FAILED to become ready")
+            log("%s FAILED to become ready" % want)
         return ok
 
 
 def pick(model_name):
-    """None means this name is gone from the machine (answer 404)."""
-    m = (model_name or "").lower()
+    """Return target key ('qwen38' or 'qwen4'), or None if removed (404)."""
+    m = (model_name or "").strip().lower()
     if "deepseek" in m or "ds41" in m or "dsv41" in m:
         return None
-    if "qwen" in m or "ornith" in m or not m:
-        return "qwen"
-    return "qwen"
+    if any(tok in m for tok in ("qwen4", "35b-a3b", "iq4_xs", "q4-lite", "q4_lite")):
+        return "qwen4" if QWEN4_CFG.is_file() else "qwen38"
+    if any(tok in m for tok in ("qwen3.8", "qwen38", "flash-next", "q2_0", "ornith")):
+        return "qwen38"
+    return _active or detect_active() or "qwen38"
 
 
 def do_load(name, restart=False):
-    """POST /v1/load in the page: (re)start the engine and, for a qwen config
-    such as ornith, let the qwen server switch inside its own engine."""
+    """POST /v1/load in the page: switch to or restart the requested model."""
     global _switching
     try:
-        if pick(name) is None:
+        target = pick(name)
+        if target is None:
             log("load %s refused: removed from this machine" % name)
             return
-        ok = ensure(restart)
-        if ok:
-            cur = current_id() or ""
-            if name and name.lower() not in (cur.lower(), "qwen"):
-                try:
-                    body = json.dumps({"model": name}).encode()
-                    key = qwen_key()
-                    fetch_json(QWEN_PORT, key, "/v1/load", method="POST", body=body, timeout=420)
-                    t0 = time.time()
-                    while time.time() - t0 < 420:
-                        st = backend_status(QWEN_PORT, key)
-                        m = ((st or {}).get("models") or {})
-                        if not m.get("switching") and (m.get("current") or "").lower() == name.lower():
-                            break
-                        time.sleep(2)
-                except Exception as e:
-                    log("load %s inside qwen: %s" % (name, e))
-        log("load %s: %s" % (name, "ok" if ok else "FAILED"))
+        ok = ensure(target, restart=restart)
+        log("load %s (%s): %s" % (name, target, "ok" if ok else "FAILED"))
     finally:
         _switching = None
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
-    server_version = "model-router/1.2"
+    server_version = "model-router/1.3"
     protocol_version = "HTTP/1.0"
 
     def log_message(self, fmt, *args):
@@ -315,6 +375,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _route(self, body):
+        """Forward to whichever model is currently loaded on 18080; NEVER auto-switch per request."""
         try:
             name = json.loads(body.decode("utf-8", "replace") or "{}").get("model", "")
         except Exception:
@@ -322,13 +383,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if pick(name) is None:
             self._json(404, {"error": {"type": "router", "code": "model_removed",
                                        "message": "%s was removed from this machine (2026-10-29); "
-                                                  "use %s" % (name, QWEN_ID)}})
+                                                  "use %s" % (name, ", ".join(known_ids()))}})
             return
-        if not ensure():
+        cur = detect_active() or _active
+        if cur:
+            self._proxy(QWEN_PORT, qwen_key(cur), body)
+            return
+        # Cold start only if nothing is loaded yet on 18080
+        if not ensure("qwen38"):
             self._json(503, {"error": {"type": "router",
-                                       "message": "qwen did not start; see model-router.log"}})
+                                       "message": "no model loaded and default failed to start; see model-router.log"}})
             return
-        self._proxy(QWEN_PORT, qwen_key(), body)
+        self._proxy(QWEN_PORT, qwen_key(_active), body)
 
     def do_OPTIONS(self):
         self.send_response(204)
@@ -346,7 +412,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path in ("/health", "/healthz"):
             if _switching or not listening(active_port()):
                 self._json(200, {"status": "ok", "service": "strata",
-                                 "model": (_switching or {}).get("to") or QWEN_ID,
+                                 "model": (_switching or {}).get("to") or id_for(_active),
                                  "loaded": False, "images": False, "max_context": 262144,
                                  "router": True, "active": _active})
                 return
@@ -405,7 +471,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             self._proxy(QWEN_PORT, qwen_key(), b"")
             return
-        # the web page and everything else: serve from the active model
         port = active_port()
         if not listening(port):
             self._json(503, {"error": {"type": "router", "message": "no model loaded yet: send a request with a model name"}})
@@ -430,10 +495,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if _switching:
                     self._json(409, {"error": {"type": "router", "message": "a switch is already running"}})
                     return
-                _switching = {"phase": "switching", "from": current_id() or _active, "to": name}
+                target = pick(name)
+                to_id = MODELS[target]["id"] if target in MODELS else name
+                _switching = {"phase": "switching", "from": current_id() or _active, "to": to_id}
             log("web load -> %s%s" % (name, " (restart)" if restart else ""))
             threading.Thread(target=do_load, args=(name, restart), daemon=True).start()
-            self._json(202, {"ok": True, "model": name})
+            self._json(202, {"ok": True, "model": to_id})
             return
         self._route(body)
 
@@ -448,5 +515,5 @@ class ThreadingServer(http.server.ThreadingHTTPServer):
 
 if __name__ == "__main__":
     _active = detect_active()
-    log("router starting on %d (qwen %d; active %s)" % (PORT, QWEN_PORT, _active))
+    log("router v1.3 starting on %d (port %d; active %s; models %s)" % (PORT, QWEN_PORT, _active, ",".join(known_ids())))
     ThreadingServer(("0.0.0.0", PORT), Handler).serve_forever()
