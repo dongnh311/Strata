@@ -632,6 +632,23 @@ leaves this PC slower, or lets a screen write an old number back over a tuned co
   Windows permission, not the code) may stay, nothing new; then restart the engine,
   run `.venv\Scripts\python.exe .orca\bench-pack-ab.py terminal\strata-ud-q2_0-tuned.json`, and send one chat call with
   `Origin: http://127.0.0.1:8081` and `"strata_mcp": true` - it must answer; an unknown origin must still get a 403.
+- **Merged v0.2.30 + Control/q4-lite 0.1.79 and prepared Qwen4-35B-A3B UD-IQ4_XS + PLE Q8_0 + unc cvec (2026-12-14).**
+  Merged upstream `main` `68d642db5` (`v0.2.30`, 545 commits; backup ref `backup-pre-0.2.30` / `backup-pre-0.2.30-tag` at `60a9cb660`).
+  Restored `thinking_off` in `terminal/serve/server_parts/http_api.py` (`SHARED_KEYS` + `clean_shared_defaults`) so all 530/530
+  tests in `test_server.py` + `test_qwen4_launch.py` pass; preserved all local customizations (`_SLOWER`, `_TOOL_HINTS`,
+  `_ANSWER_CONTENT`, `without_content_tools`, `empty_answer_retry`, `svgPng`, `kNativeFF`, Q2_K trim).
+  Added **Qwen4-35B-A3B UD-IQ4_XS + PLE Q8_0** alongside Qwen3.8 under `D:\GitHub\Strata-data\qwen4-35b-a3b\`:
+  - Engine: `strata-q4-lite-0.1.79-windows-x86_64-cuda-cuda13` (`engine\0.1.79\strata.exe` `q4_lite` + `strata-vision.exe` + CUDA 13 DLLs).
+  - Weights & pack: Unsloth `UD-IQ4_XS` (`trunk40.gguf` + `pack\ud_iq4_xs` via `qwen4_split_gguf.py` + `iq_pack.py --compat-bf16`),
+    PLE/n-gram **Q8_0** (`Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf`, 21.76 GB), calibrated 40x256 profile (`terminal\data\qwen4_strp_ranks.bin`),
+    Vision `mmproj-BF16.gguf` (GPU elastic), Loop adapter `Qwen4-35B-A3B-Loop.safetensors` (optional).
+  - Drafters: Dec-7 BF16-route MTP (`mtp\rt`, 855.6 MB experts + 69.1 MB dense) + VI-EN-code 64K draft vocab
+    (`D:\GitHub\Strata-data\mtp\draft_vocab-vi-en-code.bin`, verified 65,568/65,568 = 100.00% token-ID match with Qwen4 vocab);
+    plus `RadixArk/Qwen4-35B-A3B-Dflash2` (`dflash2\qwen4-35b-a3b-dflash2.q4_0-selq4.pack`, 222.7 MB) ready for A/B testing.
+  - Unc/refusal control vector: `cxfcxf/qwen4-35b-cvec` (`cvec\qwen4-35b-cvec.gguf`, 214 KB, `--control-vector-layer-range 8 33 --cvec-mode project --cvec-dir per-layer`, toggleable per-request via `experimental_speed_projection` and webchat Sampling drawer).
+  - Config: `terminal\strata-qwen4-35b-a3b-ud-iq4_xs.json` (full parity with Qwen3.8: MCP `gateway`+`image`, `before_load`, `trusted_origins`, `allowed_hosts`, `api_key`, `system_prompt`, `strip_cjk`, `vram_elastic`, GPU elastic vision, `reasoning_close_retry`, `reasoning_loop_recovery`, `kv int8`, 256K ctx).
+  - Router: upgraded `.orca\local-stack\model-router.py` and deployed `%LOCALAPPDATA%\strata-stack\model-router.py` to **v1.3** (backup `.bak-20261214-pre-qwen4`) for exclusive single-GPU switching on port `18080` between `qwen3.8-flash-next-ud-q2_0` and `qwen4-35b-a3b-ud-iq4_xs` via `/v1/load`, webchat dropdown, or request `model` field.
+  - Note: live GPU load, router bounce, and Qwen4 speed/accuracy benchmarks are pending until the PC is idle.
 - **The rule for the next custom change:** put every local speed or behaviour change in one place (Python's table or the
   run config), let the app read it from Control, and write it here. Never a third copy a merge can silently drop — that
   is exactly how this PC lost its speed on 2026-11-06.
