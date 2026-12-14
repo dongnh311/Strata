@@ -330,7 +330,7 @@ def origins_of(value, key: str, wildcard: bool) -> list[str]:
 
 
 SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "top_p", "top_k", "seed", "max_tokens",
-               "experimental_speed_projection")
+               "experimental_speed_projection", "thinking_off")
 
 
 def load_shared_settings(path, warn=print, *, hy4: bool = False) -> dict:
@@ -409,6 +409,11 @@ def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: boo
         elif key == "experimental_speed_projection":
             if not isinstance(value, bool):
                 raise ValueError("experimental_speed_projection: true or false")
+        elif key == "thinking_off":
+            if not isinstance(value, bool):
+                raise ValueError("thinking_off: true or false")
+            if not value:
+                continue
         else:
             raise ValueError(f"unknown setting {key!r}")
         out[key] = float(value) if key in ("temperature", "top_p") else value

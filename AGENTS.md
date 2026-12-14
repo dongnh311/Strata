@@ -1,7 +1,7 @@
 # AGENTS.md
 
-Version 0.2.28 (source merged from upstream `main` `209be8e61`: v0.2.28 + Control 0.1.75.2 / Qwen4 engine update 0.1.75.1;
-the app and Terminal are 0.2.28, Control is 0.1.75.2, upstream Qwen/Inkling/Ling engines are 0.1.73 and Qwen4 is 0.1.75.1 —
+Version 0.2.30 (source merged from upstream `main` `68d642db5`: v0.2.30 + Control 0.1.79 / Qwen4 `strata-q4-lite` engine update 0.1.79;
+the app and Terminal are 0.2.30, Control is 0.1.79, upstream Qwen/Inkling/Ling engines are 0.1.74 and Qwen4 is 0.1.79 —
 the Qwen3.8 engine binary on this PC stays 0.1.70 in `D:\GitHub\Strata-data\build-v035` and runs in production since upstream
 added no Qwen3.8 speed kernels for `sm_86`; `build-v034` (0.1.69), `build-v033` (0.1.62), `build-v032` (0.1.60.1),
 `build-v031` (0.1.59.1) and `build-v030` stay for rollback). The public model families are Qwen4-35B-A3B, Ling-3.2-Air,
