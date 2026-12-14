@@ -648,7 +648,16 @@ leaves this PC slower, or lets a screen write an old number back over a tuned co
   - Unc/refusal control vector: `cxfcxf/qwen4-35b-cvec` (`cvec\qwen4-35b-cvec.gguf`, 214 KB, `--control-vector-layer-range 8 33 --cvec-mode project --cvec-dir per-layer`, toggleable per-request via `experimental_speed_projection` and webchat Sampling drawer).
   - Config: `terminal\strata-qwen4-35b-a3b-ud-iq4_xs.json` (full parity with Qwen3.8: MCP `gateway`+`image`, `before_load`, `trusted_origins`, `allowed_hosts`, `api_key`, `system_prompt`, `strip_cjk`, `vram_elastic`, GPU elastic vision, `reasoning_close_retry`, `reasoning_loop_recovery`, `kv int8`, 256K ctx).
   - Router: upgraded `.orca\local-stack\model-router.py` and deployed `%LOCALAPPDATA%\strata-stack\model-router.py` to **v1.3** (backup `.bak-20261214-pre-qwen4`) for exclusive single-GPU switching on port `18080` between `qwen3.8-flash-next-ud-q2_0` and `qwen4-35b-a3b-ud-iq4_xs` ONLY via explicit `/v1/load` or the webchat dropdown (inference requests NEVER auto-switch: whichever model is loaded in RAM answers).
-  - Note: live GPU load, router bounce, and Qwen4 speed/accuracy benchmarks are pending until the PC is idle.
+  - **Measured live on RTX 3060 12 GB (2026-12-14, `qwen4-35b-a3b-ud-iq4_xs`, engine `0.1.79`, `PLE Q8_0`, `--kv int8`, `256K` ctx, `cvec=project:8-33`, GPU elastic vision):**
+    - Load: **20 s**, **100% 16.25 GiB expert arena pinned in RAM** (`cudaHostRegister PORTABLE ok`, ~18 GiB RAM still free), **2,969 / 10,240 (29.0%) GPU expert cache slots** (`4.71 GiB` VRAM), `1,566 MiB` VRAM free (`1,448 MiB` post-graph).
+    - **MTP Dec-7 + VI-EN-code 64K (WINNING drafter, kept in production)** vs DFlash2 selq4 (`3,313` slots):
+      - Code Python: **90.0** vs 78.5 tok/s (+14.6%, draft 83.5%);
+      - Vietnamese prose: **85.5** vs 80.8 tok/s (+5.8%, draft 67.1% vs 39.6%);
+      - Strict JSON: **102.1** vs 80.8 tok/s (+26.4%);
+      - Reasoning (`low`): **116.8** vs 103.4 tok/s (+13.0%, draft 93.8% vs 68.4%);
+      - 23,247-token cold prompt: **2,257.8 tok/s** prefill (10.4 s), needle PASS, follow-up **77.4 tok/s** decode.
+    - **Vision (`mmproj-BF16.gguf`, GPU elastic, `0.1.79/strata-vision.exe`):** cold **4.21 s** (1.8 s encoder start, 1,161 MiB VRAM, 2,015 MiB VRAM free, 115.1 tok/s decode), warm **0.80 s** (110.7 tok/s decode) — 100% OCR + object count PASS.
+    - **Features verified:** Tool calling (`get_weather` PASS), unc control vector toggle (`experimental_speed_projection: true/false` PASS), MCP (`gateway` 5 tools + `image` 5 tools), Webchat `Origin: http://127.0.0.1:8081` + `strata_mcp` → `200`, untrusted Origin + `strata_mcp` → `403`, direct `18080` without key → `401`, Tailscale `https://pc-dik-win.tail1b3f7b.ts.net:8443/v1/models` → `200`.
 - **The rule for the next custom change:** put every local speed or behaviour change in one place (Python's table or the
   run config), let the app read it from Control, and write it here. Never a third copy a merge can silently drop — that
   is exactly how this PC lost its speed on 2026-11-06.
